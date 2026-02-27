@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Plasma Hands</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden;
+            background-color: #000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            color: white;
+            font-family: sans-serif;
+        }
+        #container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+        }
+        video {
+            display: none;
+        }
+        canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            transform: scaleX(-1);
+            background: rgba(0, 0, 0, 0.75);
+        }
+        .ui-element {
+            position: absolute;
+            z-index: 10;
+            font-size: 1.2rem;
+            text-transform: uppercase;
+            letter-spacing: 3px;
+            border-radius: 5px;
+            text-align: center;
+        }
+        #loading {
+            background: rgba(0, 15, 30, 0.8);
+            border: 1px solid #00e5ff;
+            color: #00e5ff;
+            box-shadow: 0 0 20px rgba(0, 229, 255, 0.5);
+            padding: 20px 30px;
+        }
+        #startButton {
+            display: none;
+            background: rgba(0, 229, 255, 0.1);
+            border: 2px solid #00e5ff;
+            color: #00e5ff;
+            padding: 20px 40px;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            font-weight: bold;
+        }
+        #startButton:hover {
+            background: rgba(0, 229, 255, 0.4);
+            box-shadow: 0 0 30px #00e5ff;
+            transform: scale(1.05);
+        }
+    </style>
+    <script type="module">
+        import { HandLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0";
+
+        const video = document.getElementById("webcam");
+        const canvas = document.getElementById("output_canvas");
+        const ctx = canvas.getContext("2d");
+        const loading = document.getElementById("loading");
+        const startButton = document.getElementById("startButton");
+
+        let handLandmarker = undefined;
+        let lastVideoTime = -1;
+        
+        let latestHandData = null;
+        let smoothedLeft = Array(5).fill({x: 0, y: 0});
+        let smoothedRight = Array(5).fill({x: 0, y: 0});
+        let isFirstFrame = true;
+        let particles = [];
+
+        // --- Realistic Audio Engine Variables ---
+        let audioCtx;
+        let masterGain;
+        let hissGain;      // Controls the high-pitch air burning sound
+        let crackleOsc;    // Controls the "snap" speed
+        let crackleFilter; // Controls the tone of the snap
+        let isAudioActive = false;
+
+        function lerp(start, end, amt) {
+            return (1 - amt) * start + amt * end;
+        }
+
+        // --- High-Voltage Transformer Synthesizer ---
+        function initAudio() {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            masterGain = audioCtx.createGain();
+            masterGain.gain.value = 0; 
+            masterGain.connect(audioCtx.destination);
+
+            // 1. Generate White Noise (The core of all electrical sounds)
+            const bufferSize = audioCtx.sampleRate * 2;
+            const noiseBuffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+            const output = noiseBuffer.getChannelData(0);
+            for (let i = 0; i < bufferSize; i++) {
+                output[i] = Math.random() * 2 - 1; 
+            }
+            const noiseSource = audioCtx.createBufferSource();
+            noiseSource.buffer = noiseBuffer;
+            noiseSource.loop = true;
+            noiseSource.start();
+
+            // 2. The "Hiss" Layer (Constant high-frequency sizzle)
+            const hissFilter = audioCtx.createBiquadFilter();
+            hissFilter.type = 'highpass';
+            hissFilter.frequency.value = 4000; // Only high frequencies pass
+            hissGain = audioCtx.createGain();
+            hissGain.gain.value = 0; // Starts quiet, gets louder as arc stretches
+            noiseSource.connect(hissFilter);
+            hissFilter.connect(hissGain);
+            hissGain.connect(masterGain);
+
+            // 3. The "Crackle/Zap" Layer (Aggressive snapping sound)
+            crackleFilter = audioCtx.createBiquadFilter();
+            crackleFilter.type = 'bandpass';
+            crackleFilter.frequency.value = 2500;
+            crackleFilter.Q.value = 1.5;
+
+            const crackleGainNode = audioCtx.createGain();
+            crackleGainNode.gain.value = 0; // Controlled by the modulator
+
+            crackleOsc = audioCtx.createOscillator();
+            crackleOsc.type = 'sawtooth';
+            crackleOsc.frequency.value = 120; // 120Hz mimics standard AC power arcing
+            crackleOsc.start();
+            
+            const modGain = audioCtx.createGain();
+            modGain.gain.value = 2.0; 
+            crackleOsc.connect(modGain);
+            modGain.connect(crackleGainNode.gain);
+
+            noiseSource.connect(crackleFilter);
+            crackleFilter.connect(crackleGainNode);
+            crackleGainNode.connect(masterGain);
+
+            // 4. Base AC Hum (Deep background drone)
+            const humOsc = audioCtx.createOscillator();
+            humOsc.type = 'sawtooth';
+            humOsc.frequency.value = 60; 
+            humOsc.start();
+            const humGain = audioCtx.createGain();
+            humGain.gain.value = 0.05;
+            humOsc.connect(humGain);
+            humGain.connect(masterGain);
+
+            isAudioActive = true;
+        }
+
+        async function createHandLandmarker() {
+            const vision = await FilesetResolver.forVisionTasks(
+                "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm"
+            );
+            handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                baseOptions: {
+                    modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+                    delegate: "GPU"
+                },
+                runningMode: "VIDEO",
+                numHands: 2,
+                minHandDetectionConfidence: 0.5,
+                minHandPresenceConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+            startCamera();
+        }
+
+        function startCamera() {
+            navigator.mediaDevices.getUserMedia({ video: true }).then((stream) => {
+                video.srcObject = stream;
+                video.addEventListener("loadeddata", () => {
+                    loading.style.display = "none";
+                    startButton.style.display = "block";
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                });
+            });
+        }
+
+        startButton.addEventListener("click", () => {
+            startButton.style.display = "none";
+            initAudio();
+            trackHands(); 
+            renderAnimation();
+        });
+
+        function drawPlasmaArc(p1, p2, intensityModifier = 1) {
+            const dx = p2.x - p1.x;
+            const dy = p2.y - p1.y;
+            const distance = Math.hypot(dx, dy);
+            
+            const segments = Math.max(3, Math.floor(distance / 15));
+            const baseJitter = distance * 0.15; 
+
+            const drawTendril = (thickness, color, maxJitter) => {
+                ctx.beginPath();
+                ctx.moveTo(p1.x, p1.y);
+                let prevX = p1.x;
+                let prevY = p1.y;
+
+                for (let i = 1; i <= segments; i++) {
+                    const fraction = i / segments;
+                    const damping = Math.sin(fraction * Math.PI); 
+                    
+                    let targetX = p1.x + dx * fraction;
+                    let targetY = p1.y + dy * fraction;
+                    
+                    if (i < segments) {
+                        targetX += (Math.random() - 0.5) * maxJitter * damping;
+                        targetY += (Math.random() - 0.5) * maxJitter * damping;
+                    }
+
+                    const midX = (prevX + targetX) / 2;
+                    const midY = (prevY + targetY) / 2;
+                    ctx.quadraticCurveTo(prevX, prevY, midX, midY);
+                    
+                    prevX = targetX;
+                    prevY = targetY;
+
+                    if (Math.random() < 0.05 * intensityModifier) {
+                        spawnSpark(targetX, targetY);
+                    }
+                }
+                ctx.lineTo(p2.x, p2.y);
+                
+                ctx.strokeStyle = color;
+                ctx.lineWidth = thickness;
+                ctx.lineCap = "round";
+                ctx.lineJoin = "round";
+                ctx.stroke();
+            };
+
+            ctx.globalCompositeOperation = "screen";
+            drawTendril(10 + Math.random() * 5, `rgba(138, 43, 226, ${0.4 * intensityModifier})`, baseJitter);
+            drawTendril(3, `rgba(0, 229, 255, ${0.7 * intensityModifier})`, baseJitter * 1.5);
+            drawTendril(2, `rgba(0, 150, 255, ${0.6 * intensityModifier})`, baseJitter * 1.2);
+            drawTendril(1.5, `rgba(255, 255, 255, ${0.9 * intensityModifier})`, baseJitter * 0.3);
+            ctx.globalCompositeOperation = "source-over"; 
+        }
+
+        function spawnSpark(x, y) {
+            particles.push({
+                x: x,
+                y: y,
+                vx: (Math.random() - 0.5) * 15,
+                vy: (Math.random() - 0.5) * 15 - 5,
+                life: 1.0,
+                decay: 0.03 + Math.random() * 0.05,
+                color: Math.random() > 0.5 ? "#00e5ff" : "#ffffff",
+                size: Math.random() * 3 + 1
+            });
+        }
+
+        function updateAndDrawSparks() {
+            ctx.globalCompositeOperation = "screen";
+            for (let i = particles.length - 1; i >= 0; i--) {
+                let p = particles[i];
+                p.x += p.vx;
+                p.y += p.vy;
+                p.vy += 0.5; 
+                p.life -= p.decay;
+
+                if (p.life <= 0) {
+                    particles.splice(i, 1);
+                    continue;
+                }
+
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+                ctx.fillStyle = p.color;
+                ctx.globalAlpha = p.life;
+                ctx.fill();
+            }
+            ctx.globalAlpha = 1.0;
+            ctx.globalCompositeOperation = "source-over";
+        }
+
+        async function trackHands() {
+            if (video.currentTime !== lastVideoTime) {
+                lastVideoTime = video.currentTime;
+                const results = handLandmarker.detectForVideo(video, performance.now());
+                if (results.landmarks && results.landmarks.length === 2) {
+                    latestHandData = results.landmarks;
+                } else {
+                    latestHandData = null;
+                }
+            }
+            window.requestAnimationFrame(trackHands);
+        }
+
+        function renderAnimation() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.globalAlpha = 0.4;
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            ctx.globalAlpha = 1.0;
+
+            if (latestHandData) {
+                const w = canvas.width;
+                const h = canvas.height;
+                const tipIndices = [4, 8, 12, 16, 20];
+                
+                let hand0 = latestHandData[0];
+                let hand1 = latestHandData[1];
+                let leftHand, rightHand;
+                
+                if (hand0[0].x < hand1[0].x) {
+                    leftHand = hand0; rightHand = hand1;
+                } else {
+                    leftHand = hand1; rightHand = hand0;
+                }
+
+                let totalDistance = 0;
+
+                for (let i = 0; i < tipIndices.length; i++) {
+                    const targetLeft = { x: leftHand[tipIndices[i]].x * w, y: leftHand[tipIndices[i]].y * h };
+                    const targetRight = { x: rightHand[tipIndices[i]].x * w, y: rightHand[tipIndices[i]].y * h };
+
+                    if (isFirstFrame) {
+                        smoothedLeft[i] = targetLeft;
+                        smoothedRight[i] = targetRight;
+                    } else {
+                        const lerpSpeed = 0.35; 
+                        smoothedLeft[i].x = lerp(smoothedLeft[i].x, targetLeft.x, lerpSpeed);
+                        smoothedLeft[i].y = lerp(smoothedLeft[i].y, targetLeft.y, lerpSpeed);
+                        smoothedRight[i].x = lerp(smoothedRight[i].x, targetRight.x, lerpSpeed);
+                        smoothedRight[i].y = lerp(smoothedRight[i].y, targetRight.y, lerpSpeed);
+                    }
+
+                    const p1 = smoothedLeft[i];
+                    const p2 = smoothedRight[i];
+                    const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+                    totalDistance += dist;
+                    
+                    const intensity = Math.max(0.6, 1 - (dist / w)); 
+                    drawPlasmaArc(p1, p2, intensity);
+
+                    if (Math.random() < 0.2) spawnSpark(p1.x, p1.y);
+                    if (Math.random() < 0.2) spawnSpark(p2.x, p2.y);
+                }
+                
+                // --- Fix: Dynamic Un-fading Audio ---
+                if (isAudioActive) {
+                    const avgDist = totalDistance / 5;
+                    const stretchFactor = Math.min(1, avgDist / (w * 0.6)); // 0 to 1 based on stretch
+                    
+                    // 1. Keep the Master Volume High
+                    const randomFlutter = 0.8 + (Math.random() * 0.4); 
+                    // Volume actually increases slightly when stretched to mimic aggression
+                    const volumeTarget = 0.3 + (stretchFactor * 0.1); 
+                    masterGain.gain.setTargetAtTime(volumeTarget * randomFlutter, audioCtx.currentTime, 0.05);
+
+                    // 2. Modulate the Crackle Frequency 
+                    // 120Hz when close (smooth arc), ~80Hz when stretched (tearing arc)
+                    const targetCrackleFreq = lerp(120, 80, stretchFactor);
+                    crackleOsc.frequency.setTargetAtTime(targetCrackleFreq, audioCtx.currentTime, 0.1);
+
+                    // 3. Keep the "Snap" sharp (do not lower the filter frequency much)
+                    const targetFilterFreq = lerp(3500, 2500, stretchFactor);
+                    crackleFilter.frequency.setTargetAtTime(targetFilterFreq, audioCtx.currentTime, 0.1);
+
+                    // 4. Increase the high-pitched "hiss" as the arc stretches through more air
+                    const hissTarget = stretchFactor * 0.5;
+                    hissGain.gain.setTargetAtTime(hissTarget, audioCtx.currentTime, 0.1);
+                }
+
+                isFirstFrame = false;
+            } else {
+                isFirstFrame = true;
+                
+                // Slowed down the fade-out so it doesn't clip if the camera blinks/loses tracking for a millisecond
+                if (isAudioActive && masterGain.gain.value > 0.01) {
+                    masterGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.4);
+                    hissGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.4);
+                }
+            }
+
+            updateAndDrawSparks();
+            window.requestAnimationFrame(renderAnimation);
+        }
+
+        createHandLandmarker();
+    </script>
+</head>
+<body>
+    <div id="loading" class="ui-element">Charging Plasma Coils...</div>
+    <div id="startButton" class="ui-element">⚡ Power On Plasma ⚡</div>
+    
+    <div id="container">
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="output_canvas"></canvas>
+    </div>
+</body>
+</html>
